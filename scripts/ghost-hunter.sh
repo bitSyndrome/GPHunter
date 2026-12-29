@@ -11,15 +11,18 @@
 #   ghost-hunter.sh flush                        send queued (offline) events
 #   ghost-hunter.sh status                        show config + server health
 #
-# HARD RULE for `hook`: never block Claude — bounded timeouts, always exit 0,
-# queue to outbox on failure.
+# HARD RULE for `hook`: never block Claude — hand the work to a background
+# worker and return at once, always exit 0, queue to outbox on failure.
 
 CONFIG_DIR="${GPH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ghost-hunter}"
 [ -n "${GPH_CONFIG_DIR:-}" ] || CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ghost-hunter"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 OUTBOX="$CONFIG_DIR/outbox"
 CLAUDE_SETTINGS="$HOME/.claude/settings.json"
-HOOK_TIMEOUT=1.5
+POST_TIMEOUT=5
+# Seconds Claude Code allows the hook (settings.json). Claude Code raises its
+# SessionEnd budget (1.5s by default) to match this.
+HOOK_TIMEOUT=5
 
 # ── JSON helpers (prefer jq, then python3, then sed) ──────────────────────────
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -65,7 +68,7 @@ project_keys() { # <cwd>  -> prints: primary_key<TAB>local_key<TAB>repo_url
   name="$(basename "$abs")"
   host="$(hostname 2>/dev/null || echo "${HOSTNAME:-host}")"
   local_key="local:$host:$abs"
-  remote="$(t 0.8 git -C "$abs" remote get-url origin 2>/dev/null)"
+  remote="$(t 5 git -C "$abs" remote get-url origin 2>/dev/null)"
   if [ -n "$remote" ]; then
     rkey="$(printf '%s' "$remote" \
       | sed -E 's#^[a-zA-Z]+://([^@/]+@)?#:#; s#^git@##; s#:#/#; s#\.git/?$##' \
@@ -82,7 +85,7 @@ count_turns() { # <transcript_path>
 }
 
 files_changed() { # <cwd>
-  local n; n="$(t 0.8 git -C "$1" status --porcelain 2>/dev/null | grep -c .)"
+  local n; n="$(t 5 git -C "$1" status --porcelain 2>/dev/null | grep -c .)"
   echo "${n:-0}"
 }
 
@@ -98,7 +101,7 @@ scan_maturity() { # <cwd>  -> JSON object
   fi
   [ -d "$d/.github/workflows" ] || [ -f "$d/.gitlab-ci.yml" ] || [ -d "$d/.circleci" ] && ci=1
   for f in Dockerfile vercel.json fly.toml netlify.toml Procfile; do [ -f "$d/$f" ] && deploy=1; done
-  tags="$(t 0.8 git -C "$d" tag 2>/dev/null | grep -c .)"; tags="${tags:-0}"
+  tags="$(t 5 git -C "$d" tag 2>/dev/null | grep -c .)"; tags="${tags:-0}"
   if [ -f "$d/package.json" ]; then
     local v; v="$(json_get "$(cat "$d/package.json")" version)"
     [ -n "$v" ] && version="$(json_str "$v")"
@@ -133,11 +136,11 @@ post_event() { # <payload>  -> 0 on 2xx
   server="$(cfg serverUrl)"; token="$(cfg token)"
   [ -n "$server" ] && [ -n "$token" ] || return 1
   if [ -n "${GPH_DEBUG:-}" ]; then
-    body="$(curl -sS --max-time "$HOOK_TIMEOUT" -X POST "$server/api/v1/events" \
+    body="$(curl -sS --max-time "$POST_TIMEOUT" -X POST "$server/api/v1/events" \
       -H "authorization: Bearer $token" -H "content-type: application/json" -d "$1" 2>/dev/null)"
     printf 'DEBUG payload: %s\nDEBUG response: %s\n' "$1" "$body" >&2
   fi
-  code="$(curl -sS --max-time "$HOOK_TIMEOUT" -o /dev/null -w '%{http_code}' \
+  code="$(curl -sS --max-time "$POST_TIMEOUT" -o /dev/null -w '%{http_code}' \
     -X POST "$server/api/v1/events" \
     -H "authorization: Bearer $token" -H "content-type: application/json" \
     -d "$1" 2>/dev/null)"
@@ -173,24 +176,38 @@ cmd_init() {
   if have jq; then
     local tmp; tmp="$(mktemp)"
     [ -f "$CLAUDE_SETTINGS" ] || echo '{}' > "$CLAUDE_SETTINGS"
-    jq --arg cmd "$cmd" '
+    jq --arg cmd "$cmd" --argjson timeout "$HOOK_TIMEOUT" '
       def ensure(ev):
         .hooks[ev] = ((.hooks[ev] // [])
-          | if any(.[]?; (.hooks[]?.command // "") | contains("ghost-hunter")) then .
-            else . + [{"hooks":[{"type":"command","command":$cmd,"timeout":2}]}] end);
+          | if any(.[]?; (.hooks[]?.command // "") | contains("ghost-hunter"))
+            # Upgrade entries written by older versions (timeout 2).
+            then map(if .hooks then .hooks |= map(
+              if ((.command // "") | contains("ghost-hunter")) and (.timeout // 0) < $timeout
+              then .timeout = $timeout else . end) else . end)
+            else . + [{"hooks":[{"type":"command","command":$cmd,"timeout":$timeout}]}] end);
       .hooks = (.hooks // {}) | ensure("SessionStart") | ensure("SessionEnd")
     ' "$CLAUDE_SETTINGS" > "$tmp" && mv "$tmp" "$CLAUDE_SETTINGS"
     echo "✓ Installed hooks in $CLAUDE_SETTINGS"
   else
     echo "jq not found — add these hooks to $CLAUDE_SETTINGS manually:"
-    echo "  SessionStart/SessionEnd -> command: \"$cmd\" (timeout 2)"
+    echo "  SessionStart/SessionEnd -> command: \"$cmd\" (timeout $HOOK_TIMEOUT)"
   fi
 }
 
 cmd_hook() {
   [ -f "$CONFIG_FILE" ] || exit 0           # not configured -> no-op
-  local input cwd etype sid trans turns payload
-  input="$(t 0.3 cat 2>/dev/null)"          # read hook JSON from stdin
+  local input
+  input="$(t 2 cat 2>/dev/null)"            # read hook JSON from stdin
+  # Collecting and sending take longer than the SessionEnd budget ("Hook
+  # cancelled"), so do both in the background. `set -m` gives the worker its own
+  # process group; the redirects matter because Claude waits on inherited streams.
+  set -m
+  ( trap '' HUP; process_hook "$input" ) </dev/null >/dev/null 2>&1 &
+  exit 0
+}
+
+process_hook() { # <hook JSON>
+  local input="$1" cwd etype sid trans turns payload
   cwd="$(json_get "$input" cwd)"; [ -n "$cwd" ] || cwd="$PWD"
   etype="session_end"
   [ "$(json_get "$input" hook_event_name)" = "SessionStart" ] && etype="session_start"
@@ -198,9 +215,8 @@ cmd_hook() {
   trans="$(json_get "$input" transcript_path)"
   turns=0; [ "$etype" = "session_end" ] && turns="$(count_turns "$trans")"
   payload="$(build_payload "$etype" "$cwd" "$turns" "$sid" "")"
-  flush_outbox 10 >/dev/null 2>&1
-  post_event "$payload" || enqueue "$payload"
-  exit 0
+  # This event first, so a backlog can never cost us the new one.
+  if post_event "$payload"; then flush_outbox 10; else enqueue "$payload"; fi
 }
 
 cmd_log() {
@@ -242,7 +258,36 @@ cmd_scan() {
     --date=short --pretty=%cd 2>/dev/null | sort | uniq -c)"
   [ -n "$counts" ] || { echo "No commits found (not a git repo, or none in range)." >&2; exit 1; }
 
-  local events="" total=0 day count
+  # Events per request. Matches BULK_CHUNK_EVENTS in @gph/shared: sending a
+  # long history in one body would exceed the server's limit.
+  local chunk_max=400
+
+  # Post one chunk. Distinguishes "server refused" from "server unreachable",
+  # since only the latter is worth retrying later.
+  local sent_days=0
+  post_chunk() {
+    local payload="$1" http out
+    out="$(curl -sS --max-time 30 -o /tmp/gph-bulk.$$ -w '%{http_code}' \
+      -X POST "$server/api/v1/events/bulk" \
+      -H "authorization: Bearer $token" -H "content-type: application/json" \
+      -d "{\"events\":[$payload]}" 2>/dev/null)" || out=""
+    http="$out"
+    local resp=""; [ -f "/tmp/gph-bulk.$$" ] && resp="$(cat "/tmp/gph-bulk.$$")"
+    rm -f "/tmp/gph-bulk.$$"
+    if [ -z "$http" ] || [ "$http" = "000" ]; then
+      echo "✗ Server unreachable after $sent_days day(s)." >&2
+      exit 1
+    fi
+    case "$http" in
+      2*) return 0 ;;
+      *)
+        echo "✗ Server rejected the scan after $sent_days day(s) (HTTP $http): $resp" >&2
+        exit 1
+        ;;
+    esac
+  }
+
+  local events="" total=0 n=0 day count
   while read -r count day; do
     [ -n "$day" ] || continue
     total=$((total + count))
@@ -250,21 +295,22 @@ cmd_scan() {
     ev="$(printf '{"device_id":%s,"hostname":%s,"event_type":"session_end","session_id":"scan:%s","ts":"%sT12:00:00Z","project":{"key":%s,"alt_keys":%s,"name":%s,"path":%s,"repo_url":%s},"metrics":{"turns":%s,"duration_sec":0,"files_changed":0},"maturity_signals":%s,"summary":"%s commit(s) (scan)"}' \
       "$devjson" "$hostjson" "$day" "$day" "$keyjson" "$alt" "$namejson" "$pathjson" "$repojson" "$count" "$maturity" "$count")"
     events="$events${events:+,}$ev"
+    n=$((n + 1))
+    if [ "$n" -ge "$chunk_max" ]; then
+      post_chunk "$events"
+      sent_days=$((sent_days + n))
+      events=""; n=0
+    fi
   done <<EOF
 $counts
 EOF
 
-  local body resp
-  body="{\"events\":[$events]}"
-  resp="$(curl -sS --max-time 30 -X POST "$server/api/v1/events/bulk" \
-    -H "authorization: Bearer $token" -H "content-type: application/json" \
-    -d "$body" 2>/dev/null)"
-  if printf '%s' "$resp" | grep -q '"ingested"'; then
-    echo "✓ Scanned \"$name\": $total commit(s) over ${days}d → $resp"
-  else
-    echo "✗ Scan failed (server unreachable or rejected): $resp" >&2
-    exit 1
+  if [ -n "$events" ]; then
+    post_chunk "$events"
+    sent_days=$((sent_days + n))
   fi
+
+  echo "✓ Scanned \"$name\": $sent_days active day(s), $total commit(s) over ${days}d"
 }
 
 flush_outbox() {

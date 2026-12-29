@@ -66,15 +66,16 @@
 - [x] `POST /api/v1/events` 전송 (Bearer)
 
 ### 장애 격리 (최우선) ⚠️
-- [x] watchdog 타임아웃 1.8s (settings 2s 예산 내) + POST 1.5s abort
+- [x] 훅은 입력만 분리(detached) 워커에 넘기고 즉시 종료 — `SessionEnd` 예산 초과(`Hook cancelled`) 방지
+- [x] watchdog 타임아웃 4s (settings 5s 예산 내), 워커는 120s + POST 5s abort
 - [x] **모든 경로에서 exit 0** (실패 무음, `.catch().finally(exit 0)`)
-- [x] 비동기 — git 호출 800ms 타임아웃, Claude 블로킹 금지
+- [x] 비동기 — git 호출 5s 타임아웃(워커 안에서), Claude 블로킹 금지
 - [x] 네트워크 실패 시 `~/.config/ghost-hunter/outbox/` 큐잉
 - [x] 다음 실행 시 outbox flush (첫 실패 시 중단해 예산 보호)
 
 ### 설치 / UX
 - [x] `ghost-hunter init` — 설정 저장 + Claude settings Hook 자동 주입 (idempotent)
-- [x] `~/.claude/settings.json` Hook 자동 주입 (`SessionStart`/`SessionEnd`, timeout 2)
+- [x] `~/.claude/settings.json` Hook 자동 주입 (`SessionStart`/`SessionEnd`, timeout 5, 구버전 항목은 자동 상향)
 - [x] `ghost-hunter login <server> <token>` / `status` / `flush`
 - [x] 수동 폴백: `ghost-hunter log "<project>" "<summary>"`
 - [x] npm 글로벌 패키지 `bin` 설정 (`ghost-hunter`, `ghost-hunter-hook`) + `dist` emit

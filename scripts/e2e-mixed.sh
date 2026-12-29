@@ -42,6 +42,13 @@ GPH_CONFIG_DIR="$SH_CFG" bash scripts/ghost-hunter.sh login "http://localhost:$P
 echo "{\"hook_event_name\":\"SessionEnd\",\"cwd\":\"$REPO_B\",\"transcript_path\":\"$TB\"}" \
   | GPH_CONFIG_DIR="$SH_CFG" bash scripts/ghost-hunter.sh hook
 
+# Hooks report from a detached worker, so give both events time to arrive.
+for _ in $(seq 50); do
+  curl -s -H "authorization: Bearer $TOK" "http://localhost:$PORT/api/v1/projects" \
+    | grep -q '"total_turns":5' && break
+  sleep 0.2
+done
+
 echo "--- client identities ---"
 echo "node  cwd=$REPO_A  device=$(grep -o '\"deviceId\"[^,]*' "$NODE_CFG/config.json")"
 echo "shell cwd=$REPO_B  device=$(grep -o '\"deviceId\"[^,]*' "$SH_CFG/config.json")"
