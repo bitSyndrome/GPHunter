@@ -5,7 +5,7 @@ import os from "node:os";
 import { normalizeRepoUrl, type MaturitySignals } from "@gph/shared";
 
 /** Run a git command; return null on any failure (never throws). */
-function git(cwd: string, args: string[], timeout = 800): string | null {
+function git(cwd: string, args: string[], timeout = 5000): string | null {
   try {
     return execFileSync("git", args, {
       cwd,
@@ -13,6 +13,7 @@ function git(cwd: string, args: string[], timeout = 800): string | null {
       maxBuffer: 16 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"],
       encoding: "utf8",
+      windowsHide: true, // the detached hook worker has no console to share
     }).trim();
   } catch {
     return null;
@@ -150,7 +151,9 @@ export function scanMaturity(cwd: string): MaturitySignals {
       "netlify.toml",
       "Procfile",
     ),
-    git_tags: tagCount ? tagCount.split("\n").filter((l) => l.trim()).length : 0,
+    git_tags: tagCount
+      ? tagCount.split("\n").filter((l) => l.trim()).length
+      : 0,
     version: readPackageVersion(cwd),
   };
 }

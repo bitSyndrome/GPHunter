@@ -15,7 +15,7 @@ import {
   commitsByDay,
 } from "./collect.ts";
 import { postEvent, postBulk, enqueue, flushOutbox } from "./send.ts";
-import { runHook } from "./hookrun.ts";
+import { HOOK_TIMEOUT_SEC, runHook } from "./hookrun.ts";
 import { BULK_CHUNK_EVENTS, type EventPayload } from "@gph/shared";
 
 const CLAUDE_SETTINGS = path.join(os.homedir(), ".claude", "settings.json");
@@ -61,14 +61,25 @@ function injectClaudeHooks(): boolean {
 
   for (const event of ["SessionStart", "SessionEnd"]) {
     const groups = (hooks[event] ??= []) as Array<{
-      hooks?: Array<{ command?: string }>;
+      hooks?: Array<{ command?: string; timeout?: number }>;
     }>;
-    const already = groups.some((g) =>
-      g.hooks?.some((h) => h.command?.includes("ghost")),
-    );
-    if (!already) {
-      groups.push({ hooks: [{ command, type: "command", timeout: 2 } as never] });
+    const ours = groups
+      .flatMap((g) => g.hooks ?? [])
+      .filter((h) => h.command === command || h.command?.includes("ghost"));
+    if (ours.length === 0) {
+      groups.push({
+        hooks: [
+          { command, type: "command", timeout: HOOK_TIMEOUT_SEC } as never,
+        ],
+      });
       changed = true;
+    }
+    for (const h of ours) {
+      // Upgrade entries written by older versions (timeout 2).
+      if ((h.timeout ?? 0) < HOOK_TIMEOUT_SEC) {
+        h.timeout = HOOK_TIMEOUT_SEC;
+        changed = true;
+      }
     }
   }
 
@@ -243,7 +254,9 @@ async function cmdStatus(): Promise<void> {
   }
   let queued = 0;
   try {
-    queued = fs.readdirSync(outboxDir()).filter((f) => f.endsWith(".json")).length;
+    queued = fs
+      .readdirSync(outboxDir())
+      .filter((f) => f.endsWith(".json")).length;
   } catch {
     /* none */
   }

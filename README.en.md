@@ -189,6 +189,11 @@ python scripts/ghost_hunter.py status
 > automatically. Even if the server is down, events queue in the outbox and are
 > sent on the next run.
 
+> **Seeing `SessionEnd hook … failed: Hook cancelled` when a session ends?** That
+> is an outdated agent. Update the server to the latest code, then on that PC
+> re-run the install command above and `ghost-hunter init` once more (no need to
+> `login` again).
+
 ### Manual logging (one-off, no Hook)
 
 ```bash

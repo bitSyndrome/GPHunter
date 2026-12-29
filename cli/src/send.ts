@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import type { EventPayload } from "@gph/shared";
 import { type CliConfig, outboxDir } from "./config.ts";
 
-const POST_TIMEOUT_MS = 1500;
+const POST_TIMEOUT_MS = 5000;
 
 /** POST one event. Returns true on 2xx, false on any failure (never throws). */
 export async function postEvent(
@@ -102,7 +102,7 @@ export function enqueue(payload: EventPayload): void {
 
 /**
  * Try to flush queued events. Stops at the first failure (server likely still
- * down) to stay within the hook's time budget. Returns count flushed.
+ * down). Returns count flushed.
  */
 export async function flushOutbox(cfg: CliConfig, max = 20): Promise<number> {
   let files: string[];

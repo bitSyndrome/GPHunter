@@ -183,6 +183,10 @@ python scripts/ghost_hunter.py status
 > 설치 후 새 Claude Code 세션을 열고 닫을 때마다 활동이 자동 보고됩니다.
 > 서버가 꺼져 있어도 이벤트는 outbox에 쌓였다가 다음 실행 때 자동 전송됩니다.
 
+> **세션 종료 시 `SessionEnd hook … failed: Hook cancelled`가 뜬다면** 구버전
+> 에이전트입니다. 서버를 최신 코드로 갱신한 뒤, 해당 PC에서 위 설치 명령을 다시
+> 실행하고 `ghost-hunter init`을 한 번 더 실행하세요 (`login`은 다시 할 필요 없음).
+
 ### 수동 기록 (Hook 없이 한 번만)
 
 ```bash

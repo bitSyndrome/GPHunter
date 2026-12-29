@@ -13,8 +13,8 @@ interchangeable.
   python ghost_hunter.py flush                        send queued (offline) events
   python ghost_hunter.py status                       show config + server health
 
-HARD RULE for `hook`: never block Claude — bounded timeouts, always exit 0,
-queue to the outbox on failure.
+HARD RULE for `hook`: never block Claude — hand the work to a detached worker
+and return at once, always exit 0, queue to the outbox on failure.
 """
 import json
 import os
@@ -29,8 +29,16 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-POST_TIMEOUT = 1.5
-GIT_TIMEOUT = 0.8
+# These run in the detached worker, not inside Claude's hook budget, so they can
+# afford a slow disk or network.
+POST_TIMEOUT = 5
+GIT_TIMEOUT = 5
+# Seconds Claude Code allows the hook (settings.json). Claude Code raises its
+# SessionEnd budget (1.5s by default) to match this. The hook normally returns
+# in a fraction of it; the slack is for a cold interpreter start on Windows.
+HOOK_TIMEOUT = 5
+HOOK_WATCHDOG = 4
+WORKER_WATCHDOG = 120
 # Events per /events/bulk request. Matches BULK_CHUNK_EVENTS in @gph/shared:
 # a long backfill would otherwise exceed the server's body limit in one shot.
 BULK_CHUNK = 400
@@ -88,7 +96,8 @@ def git(args, cwd, timeout=GIT_TIMEOUT):
             ["git", *args],
             cwd=cwd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
         if out.returncode != 0:
@@ -345,14 +354,20 @@ def cmd_init(argv):
     changed = False
     for event in ("SessionStart", "SessionEnd"):
         groups = hooks.setdefault(event, [])
-        already = any(
-            "ghost" in (h.get("command", ""))
+        ours = [
+            h
             for g in groups
             for h in g.get("hooks", [])
-        )
-        if not already:
-            groups.append({"hooks": [{"type": "command", "command": command, "timeout": 2}]})
+            if "ghost" in h.get("command", "")
+        ]
+        if not ours:
+            groups.append({"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]})
             changed = True
+        for h in ours:
+            # Upgrade entries written by older versions (timeout 2).
+            if h.get("timeout", 0) < HOOK_TIMEOUT:
+                h["timeout"] = HOOK_TIMEOUT
+                changed = True
     if changed:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
@@ -362,14 +377,73 @@ def cmd_init(argv):
     print("\nDone. New Claude Code sessions will now report activity. \U0001f47b")
 
 
+def spawn_worker(raw: bytes) -> bool:
+    """Run `hook-worker` detached from Claude Code, passing it the hook input."""
+    args = [sys.executable, os.path.abspath(__file__), "hook-worker"]
+    if os.name == "nt":
+        # CREATE_NO_WINDOW (not DETACHED_PROCESS): git then inherits the hidden
+        # console instead of flashing a new one. Leaving the job object keeps the
+        # worker alive if Claude's is torn down, but not every job permits it.
+        base = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        variants = [
+            {"creationflags": base | subprocess.CREATE_BREAKAWAY_FROM_JOB},
+            {"creationflags": base},
+        ]
+    else:
+        variants = [{"start_new_session": True}]
+    for extra in variants:
+        try:
+            # Redirect every stream: Claude Code waits on inherited ones.
+            p = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **extra,
+            )
+        except OSError:
+            continue
+        try:
+            p.stdin.write(raw)
+            p.stdin.close()
+        except OSError:
+            pass
+        return True
+    return False
+
+
 def cmd_hook(argv):
-    # Watchdog: guarantee we never exceed the hook budget.
-    threading.Timer(1.8, lambda: os._exit(0)).start()
+    """Called by Claude Code. Only hands off; collecting and sending take longer
+    than the SessionEnd budget allows ("Hook cancelled")."""
+    threading.Timer(HOOK_WATCHDOG, lambda: os._exit(0)).start()
+    try:
+        if not load_config():
+            return
+        raw = b"" if sys.stdin.isatty() else sys.stdin.buffer.read()
+        if not spawn_worker(raw):
+            process_hook(raw)
+    except Exception:
+        pass
+    finally:
+        os._exit(0)
+
+
+def cmd_hook_worker(argv):
+    threading.Timer(WORKER_WATCHDOG, lambda: os._exit(0)).start()
+    try:
+        process_hook(sys.stdin.buffer.read())
+    finally:
+        os._exit(0)
+
+
+def process_hook(raw_input: bytes) -> None:
     try:
         cfg = load_config()
         if not cfg:
             return
-        raw = "" if sys.stdin.isatty() else sys.stdin.read()
+        # Claude Code writes UTF-8. Decoding with the console code page (cp949,
+        # cp1252) fails or garbles any path with non-ASCII characters.
+        raw = raw_input.decode("utf-8", "replace")
         data = {}
         if raw.strip():
             try:
@@ -385,13 +459,13 @@ def cmd_hook(argv):
             turns=turns, session_id=data.get("session_id"),
         )
         payload["metrics"]["files_changed"] = files_changed(cwd)
-        flush_outbox(cfg, 10)
-        if not post_event(cfg, payload):
+        # This event first, so a backlog can never cost us the new one.
+        if post_event(cfg, payload):
+            flush_outbox(cfg, 10)
+        else:
             enqueue(payload)
     except Exception:
         pass
-    finally:
-        os._exit(0)
 
 
 def cmd_log(argv):
@@ -516,6 +590,7 @@ def main():
     rest = argv[1:]
     handlers = {
         "login": cmd_login, "init": cmd_init, "hook": cmd_hook,
+        "hook-worker": cmd_hook_worker,
         "log": cmd_log, "scan": cmd_scan, "flush": cmd_flush, "status": cmd_status,
     }
     handler = handlers.get(cmd)
