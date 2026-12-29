@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
+import { migrateSessionTurns } from "./sessions.ts";
 
 export type DB = Database.Database;
 
@@ -69,6 +70,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_project ON events(project_id);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
 CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id);
 `;
 
@@ -81,6 +83,7 @@ export function openDb(dbPath: string, seedToken: string): DB {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   db.exec(SCHEMA);
+  migrateSessionTurns(db);
   seed(db, seedToken);
   return db;
 }

@@ -16,6 +16,7 @@ import {
   type Stats,
 } from "@gph/shared";
 import type { DB } from "./db.ts";
+import { recountSession, reportsSessionTurns } from "./sessions.ts";
 
 interface ProjectRow {
   id: number;
@@ -145,6 +146,7 @@ export function ingestEvent(
   const ts = payload.ts ?? nowIso;
   const turns = payload.metrics?.turns ?? 0;
   const isStart = payload.event_type === "session_start";
+  const cumulative = reportsSessionTurns(payload);
   const maturity = payload.maturity_signals
     ? computeMaturityScore(payload.maturity_signals)
     : null;
@@ -275,8 +277,8 @@ export function ingestEvent(
 
     db.prepare(
       `INSERT INTO events
-         (project_id, device_id, event_type, session_id, ts, turns, duration_sec, files_changed, summary)
-       VALUES (@pid, @dev, @type, @sid, @ts, @turns, @dur, @files, @summary)`,
+         (project_id, device_id, event_type, session_id, ts, turns, session_turns, duration_sec, files_changed, summary)
+       VALUES (@pid, @dev, @type, @sid, @ts, @turns, @sessionTurns, @dur, @files, @summary)`,
     ).run({
       pid: projectId,
       dev: payload.device_id,
@@ -284,10 +286,12 @@ export function ingestEvent(
       sid: payload.session_id ?? null,
       ts,
       turns,
+      sessionTurns: cumulative ? turns : null,
       dur: payload.metrics?.duration_sec ?? 0,
       files: payload.metrics?.files_changed ?? 0,
       summary: payload.summary ?? null,
     });
+    if (cumulative) recountSession(db, userId, payload.session_id!);
 
     const row = db
       .prepare("SELECT last_active_at, total_turns FROM projects WHERE id = ?")

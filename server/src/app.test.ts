@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { openDb } from "./db.ts";
 import { createApp } from "./app.ts";
@@ -329,6 +332,125 @@ test("normal hook sessions are NOT deduped (SessionStart + SessionEnd)", async (
   assert.equal(p.total_turns, 6, "SessionEnd turns counted, not skipped");
   assert.equal(p.total_sessions, 1);
   server.close();
+});
+
+/** A session end as agents send it: `turns` counts the whole transcript. */
+const sessionEnd = (ts: string, turns: number, extra = {}) => ({
+  device_id: "d",
+  event_type: "session_end",
+  session_id: "resumed",
+  ts,
+  project: { key: "k", name: "n" },
+  metrics: { turns },
+  ...extra,
+});
+
+async function postAll(base: string, events: object[]) {
+  for (const ev of events) {
+    const res = await fetch(`${base}/api/v1/events`, {
+      method: "POST",
+      headers: authed(),
+      body: JSON.stringify(ev),
+    });
+    assert.equal(res.status, 200);
+  }
+}
+
+async function totals(base: string) {
+  const list = (await (
+    await fetch(`${base}/api/v1/projects`, { headers: authed() })
+  ).json()) as { id: number; name: string; total_turns: number }[];
+  return Object.fromEntries(list.map((p) => [p.name, p.total_turns]));
+}
+
+async function activity(base: string) {
+  const [p] = await (
+    await fetch(`${base}/api/v1/projects`, { headers: authed() })
+  ).json();
+  const detail = await (
+    await fetch(`${base}/api/v1/projects/${p.id}`, { headers: authed() })
+  ).json();
+  return Object.fromEntries(
+    detail.activity
+      .filter((a: { turns: number }) => a.turns > 0)
+      .map((a: { day: string; turns: number }) => [a.day, a.turns]),
+  );
+}
+
+const daysAgo = (n: number) =>
+  new Date(Date.now() - n * 86_400_000).toISOString();
+
+test("a resumed session adds only its new turns, on the day they happened", async () => {
+  const [d3, d2, d1] = [daysAgo(3), daysAgo(2), daysAgo(1)];
+  const ends = [sessionEnd(d3, 10), sessionEnd(d2, 25), sessionEnd(d1, 25)];
+  const expected = { [d3.slice(0, 10)]: 10, [d2.slice(0, 10)]: 15 };
+
+  // In order, delivered late from an outbox, and with a retry of the same event.
+  for (const order of [
+    [0, 1, 2],
+    [2, 0, 1],
+    [0, 1, 1, 2, 0],
+  ]) {
+    const { server, base } = startServer();
+    await postAll(base, order.map((i) => ends[i]));
+    assert.deepEqual(await totals(base), { n: 25 }, `order ${order}`);
+    assert.deepEqual(await activity(base), expected, `order ${order}`);
+    server.close();
+  }
+});
+
+test("a session that moves between projects splits its turns", async () => {
+  const { server, base } = startServer();
+  await postAll(base, [
+    sessionEnd(daysAgo(2), 10),
+    sessionEnd(daysAgo(1), 14, { project: { key: "other", name: "other" } }),
+  ]);
+  assert.deepEqual(await totals(base), { n: 10, other: 4 });
+  server.close();
+});
+
+test("manual logs and separate sessions still add up", async () => {
+  const { server, base } = startServer();
+  await postAll(base, [
+    sessionEnd(daysAgo(2), 1, { session_id: undefined }),
+    sessionEnd(daysAgo(2), 1, { session_id: undefined }),
+    sessionEnd(daysAgo(1), 5, { session_id: "a" }),
+    sessionEnd(daysAgo(1), 5, { session_id: "b" }),
+  ]);
+  assert.deepEqual(await totals(base), { n: 12 });
+  server.close();
+});
+
+test("opening an older database corrects double-counted turns once", () => {
+  const file = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), "gph-db-")),
+    "old.sqlite",
+  );
+  const old = openDb(file, TOKEN);
+  old.exec(`
+    ALTER TABLE events DROP COLUMN session_turns;
+    INSERT INTO projects (id, user_id, project_key, name, first_seen_at, last_active_at, total_turns)
+      VALUES (1, 1, 'k', 'n', '2026-01-01', '2026-01-03', 43);
+    INSERT INTO events (project_id, device_id, event_type, session_id, ts, turns) VALUES
+      (1, 'd', 'session_start', 's', '2026-01-01T00:00:00Z', 0),
+      (1, 'd', 'session_end', 's', '2026-01-01T01:00:00Z', 10),
+      (1, 'd', 'session_end', 's', '2026-01-02T01:00:00Z', 25),
+      (1, 'd', 'session_end', 'scan:2026-01-02', '2026-01-02T12:00:00Z', 7),
+      (1, 'd', 'session_end', NULL, '2026-01-03T01:00:00Z', 1);
+  `);
+  old.close();
+
+  for (let i = 0; i < 2; i++) {
+    const db = openDb(file, TOKEN);
+    const rows = db
+      .prepare("SELECT turns, session_turns FROM events ORDER BY id")
+      .raw()
+      .all();
+    assert.deepEqual(rows, [[0, null], [10, 10], [15, 25], [7, null], [1, null]]);
+    const total = db.prepare("SELECT total_turns FROM projects").pluck().get();
+    assert.equal(total, 33);
+    db.close();
+  }
 });
 
 test("serves agent scripts and install.sh without auth", async () => {
